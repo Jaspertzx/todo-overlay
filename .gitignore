@@ -1,0 +1,24 @@
+# Your actual tasks and your completion log. Personal, and they keep growing
+# every day you use the widget - they have no business in a public repo.
+# The app recreates both from nothing, so a fresh clone just starts empty.
+tasks.txt
+history.txt
+
+# Window position, height, theme.
+settings.json
+
+# Compiled Python - a .pyc embeds the absolute source path, i.e. your username.
+__pycache__/
+*.py[cod]
+
+# Environments
+.venv/
+venv/
+env/
+
+# Editors and OS litter
+.vscode/
+.idea/
+desktop.ini
+Thumbs.db
+*.log
