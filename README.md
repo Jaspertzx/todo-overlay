@@ -24,6 +24,8 @@ the `.vbs` in that folder.
 | Tick a task | Click anywhere on the row |
 | Untick | Click it again |
 | Reorder by priority | Drag a row up or down |
+| Make it a subtask | Drag the row right, under the task above it (drag left to undo) |
+| Add a subtask directly | Start the text with `-`, e.g. `- book hotel` |
 | Delete | Hover the row, click the `×` |
 | Completed history | The `◷` button, or `Ctrl+H` |
 | Light / dark | The `☀` / `☾` button, or `Ctrl+L` |
@@ -41,6 +43,19 @@ the `.vbs` in that folder.
   you can see what you got done. They clear at midnight.
 
 The window rolls over on its own at midnight — no need to restart it.
+
+## Subtasks
+
+Drag a task to the right and it tucks in under the task above it, one level deep.
+The big task shows a `2/5` count, and turns **green** by itself once every subtask
+is ticked. Clicking the big task ticks (or clears) all of its subtasks at once.
+
+Ticked subtasks stay visible, struck through, for as long as their big task is still
+open, so you can see the progress. Once the whole thing is green, it and all its
+subtasks clear at midnight like any other finished task.
+
+Dragging a big task moves its subtasks with it. Deleting it keeps the subtasks and
+moves them out to the top level.
 
 ## Priority order
 
@@ -65,10 +80,11 @@ Everything lives next to the script, as plain text.
 **`tasks.txt`**, the live list, one task per line:
 
 ```
-kind|id|created|done|title
+kind|id|created|done|parent|title
 ```
 
-`kind` is `daily` or `once`. `done` is the completion date — for a daily task it's
+`kind` is `daily` or `once`. `parent` is the id of the task it's indented under,
+empty for a top-level task. `done` is the completion date — for a daily task it's
 the last day you ticked it, empty means not done. Completed one-off tasks stay in
 the file as a record but drop off the list the next day. Line order is priority
 order.
