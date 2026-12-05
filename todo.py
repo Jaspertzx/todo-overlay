@@ -1,7 +1,7 @@
 """Daily Todo - a small always-on-top desktop widget.
 
 Data lives next to this file:
-    tasks.txt    the live list      kind|id|created|done|title
+    tasks.txt    the live list      kind|id|created|done|parent|title
     history.txt  completion log     date|kind|id|title
 
 Run with:  py todo.py
@@ -62,6 +62,7 @@ ROW_HEIGHT = 38
 ROW_STEP = ROW_HEIGHT + 1
 CARD_RADIUS = 14
 DRAG_THRESHOLD = 5
+INDENT = 24
 
 
 # ------------------------------------------------------------------ theme ---
@@ -154,9 +155,13 @@ class Task:
     created: date
     done: date | None
     title: str
+    parent: str | None = None  # tid of the task this is indented under
 
-    def done_today(self, today: date) -> bool:
-        return self.done == today
+    def checked(self, today: date) -> bool:
+        """Daily tasks are ticked for the day; a one-off stays ticked once done."""
+        if self.kind == "daily":
+            return self.done == today
+        return self.done is not None
 
     def visible(self, today: date) -> bool:
         """Daily tasks always show. One-off tasks show until the day after they're done."""
@@ -171,7 +176,7 @@ class Task:
 
     def to_line(self) -> str:
         done = self.done.isoformat() if self.done else ""
-        return f"{self.kind}|{self.tid}|{self.created.isoformat()}|{done}|{clean(self.title)}"
+        return f"{self.kind}|{self.tid}|{self.created.isoformat()}|{done}|{self.parent or ''}|{clean(self.title)}"
 
 
 def clean(text: str) -> str:
@@ -179,10 +184,12 @@ def clean(text: str) -> str:
 
 
 HEADER = (
-    "# Daily Todo store. One task per line: kind|id|created|done|title\n"
+    "# Daily Todo store. One task per line: kind|id|created|done|parent|title\n"
     "# kind   : daily (repeats every day) or once (single task)\n"
     "# done   : for 'once', the day it was completed; for 'daily', the last day\n"
     "#          it was completed. Empty means not done.\n"
+    "# parent : id of the task this one is indented under. Empty for top level.\n"
+    "#          A task with subtasks is done when all of them are.\n"
     "# Line order is your priority order - drag rows in the app to change it.\n"
     "# Safe to edit by hand while the app is closed.\n"
 )
@@ -202,10 +209,12 @@ def load_tasks() -> list[Task]:
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            parts = line.split("|", 4)
-            if len(parts) != 5:
+            parts = line.split("|", 5)
+            if len(parts) == 5:  # written before subtasks existed
+                parts.insert(4, "")
+            if len(parts) != 6:
                 continue
-            kind, tid, created, done, title = parts
+            kind, tid, created, done, parent, title = parts
             if kind not in ("daily", "once") or not title.strip():
                 continue
             try:
@@ -213,7 +222,12 @@ def load_tasks() -> list[Task]:
                 done_d = date.fromisoformat(done) if done else None
             except ValueError:
                 continue
-            tasks.append(Task(kind, tid, created_d, done_d, title))
+            tasks.append(Task(kind, tid, created_d, done_d, title, parent or None))
+    # one level deep only: anything pointing at a missing or nested parent goes top level
+    roots = {t.tid for t in tasks if t.parent is None}
+    for t in tasks:
+        if t.parent is not None and t.parent not in roots:
+            t.parent = None
     return tasks
 
 
@@ -488,11 +502,22 @@ class TaskLabel(QWidget):
         super().__init__(parent)
         self._text = text
         self._strike = 0.0
+        self._group = False
         self._anim = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         f = QFont(self.font())
         f.setPointSizeF(10.0)
         self.setFont(f)
+
+    def set_group(self, group: bool) -> None:
+        """A task with subtasks: bold, and it turns green instead of striking through."""
+        if group == self._group:
+            return
+        self._group = group
+        f = QFont(self.font())
+        f.setWeight(QFont.DemiBold if group else QFont.Normal)
+        self.setFont(f)
+        self.update()
 
     def _get_strike(self):
         return self._strike
@@ -523,11 +548,11 @@ class TaskLabel(QWidget):
         p.setRenderHint(QPainter.TextAntialiasing)
         fm = QFontMetrics(self.font())
         text = fm.elidedText(self._text, Qt.ElideRight, self.width())
-        p.setPen(lerp_color(T.text, T.faint, self._strike))
+        p.setPen(lerp_color(T.text, T.accent if self._group else T.faint, self._strike))
         p.setFont(self.font())
         p.drawText(self.rect(), Qt.AlignVCenter | Qt.AlignLeft, text)
 
-        if self._strike > 0:
+        if self._strike > 0 and not self._group:
             w = min(fm.horizontalAdvance(text), self.width())
             y = self.height() / 2 + 0.5
             pen = QPen(lerp_color(T.text, T.faint, self._strike * 0.7), 1.4)
@@ -538,12 +563,15 @@ class TaskLabel(QWidget):
 
 # --------------------------------------------------------------- task row ---
 class TaskRow(QWidget):
-    def __init__(self, task: Task, today: date, on_toggle, on_delete, parent=None):
+    def __init__(self, task: Task, today: date, on_toggle, on_delete, depth: int = 0, parent=None):
         super().__init__(parent)
         self.task = task
         self.today = today
         self.on_toggle = on_toggle
         self.on_delete = on_delete
+        self.depth = depth  # 0 top level, 1 indented under the row above
+        self.progress: tuple[int, int] | None = None  # (done, total) when it has subtasks
+        self._shown_done: bool | None = None
         self._hover = False
         self._dragging = False
         self._press_pos = None
@@ -591,25 +619,33 @@ class TaskRow(QWidget):
             f" font-size: 15px; }}"
             f"QPushButton:hover {{ color: #F87171; }}"
         )
-        self._refresh_badge(self.task.done_today(self.today))
+        self._refresh_badge(self.task.checked(self.today))
         self.tick.update()
         self.label.update()
         self.update()
 
     def refresh_state(self, animate: bool) -> None:
-        done = self.task.done_today(self.today)
-        if animate:
-            self.tick.animate(done)
-            self.label.animate(done)
-        else:
+        """Bring the tick, label and badge in line with the task; only animates real changes."""
+        done = self.task.checked(self.today)
+        self.label.set_group(self.progress is not None)
+        if not animate:
             self.tick.set_checked_instantly(done)
             self.label.set_struck_instantly(done)
+        elif done != self._shown_done:
+            self.tick.animate(done)
+            self.label.animate(done)
+        self._shown_done = done
         self._refresh_badge(done)
         self.update()
 
     def _refresh_badge(self, done: bool) -> None:
         overdue = self.task.overdue_days(self.today)
-        if done:
+        if self.progress is not None:
+            n, total = self.progress
+            colour = T.accent if n == total else T.muted
+            self.badge.setText(f"{n}/{total}")
+            self.badge.setStyleSheet(f"color: {colour.name()}; background: transparent;")
+        elif done:
             self.badge.setText("")
         elif overdue:
             word = "day" if overdue == 1 else "days"
@@ -630,15 +666,15 @@ class TaskRow(QWidget):
     def mouseMoveEvent(self, event):
         if self._press_pos is None:
             return
-        dy = event.position().toPoint().y() - self._press_pos.y()
-        if not self._dragging and abs(dy) > DRAG_THRESHOLD:
+        delta = event.position().toPoint() - self._press_pos
+        if not self._dragging and max(abs(delta.x()), abs(delta.y())) > DRAG_THRESHOLD:
             self._dragging = True
             self._moved = True
             self.delete_btn.hide()
             self.setCursor(Qt.ClosedHandCursor)
             self.parent().begin_drag(self)
         if self._dragging:
-            self.parent().drag_to(self, self.y() + dy)
+            self.parent().drag_to(self, self.x() + delta.x(), self.y() + delta.y())
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -666,31 +702,38 @@ class TaskRow(QWidget):
         super().leaveEvent(event)
 
     # -- animation ---------------------------------------------------------
-    def slide_to(self, y: int, animate: bool) -> None:
+    def slide_to(self, x: int, y: int, animate: bool) -> None:
+        end = QPoint(x, y)
+        self.stop_sliding()
         if not animate or not self.isVisible():
-            self.move(0, y)
+            self.move(end)
             return
-        if self.y() == y:
+        if self.pos() == end:
             return
         anim = QPropertyAnimation(self, b"pos", self)
         anim.setDuration(220)
         anim.setStartValue(self.pos())
-        anim.setEndValue(QPoint(0, y))
+        anim.setEndValue(end)
         anim.setEasingCurve(QEasingCurve.OutCubic)
         self._pos_anim = anim
         anim.start()
 
-    def fade_in(self, y: int) -> None:
+    def stop_sliding(self) -> None:
+        if self._pos_anim is not None:
+            self._pos_anim.stop()
+            self._pos_anim = None
+
+    def fade_in(self, x: int, y: int) -> None:
         effect = QGraphicsOpacityEffect(self)
         effect.setOpacity(0.0)
         self.setGraphicsEffect(effect)
-        self.move(0, y + 10)
+        self.move(x, y + 10)
 
         group = QParallelAnimationGroup(self)
         slide = QPropertyAnimation(self, b"pos", self)
         slide.setDuration(250)
-        slide.setStartValue(QPoint(0, y + 10))
-        slide.setEndValue(QPoint(0, y))
+        slide.setStartValue(QPoint(x, y + 10))
+        slide.setEndValue(QPoint(x, y))
         slide.setEasingCurve(QEasingCurve.OutCubic)
         group.addAnimation(slide)
         fade = QPropertyAnimation(effect, b"opacity", self)
@@ -714,7 +757,7 @@ class TaskRow(QWidget):
         slide = QPropertyAnimation(self, b"pos", self)
         slide.setDuration(200)
         slide.setStartValue(self.pos())
-        slide.setEndValue(QPoint(24, self.y()))
+        slide.setEndValue(QPoint(self.x() + 24, self.y()))
         slide.setEasingCurve(QEasingCurve.InCubic)
         group.addAnimation(slide)
         group.finished.connect(done_callback)
@@ -755,31 +798,34 @@ class ListView(QWidget):
         super().__init__(parent)
         self.on_reorder = on_reorder
         self.rows: list[TaskRow] = []
-        self._drag_row = None
-        self._drag_from = 0
+        self._drag_unit: list[TaskRow] = []  # the dragged row, plus its subtasks if it has any
+        self._drag_from: list[tuple[TaskRow, int]] = []
 
-    def reflow(self, animate: bool = True, skip: TaskRow | None = None) -> None:
+    def _fit(self, row: TaskRow) -> None:
+        row.resize(self.width() - row.depth * INDENT, ROW_HEIGHT)
+
+    def reflow(self, animate: bool = True, skip=()) -> None:
         for i, row in enumerate(self.rows):
-            row.resize(self.width(), ROW_HEIGHT)
-            if row is not skip:
-                row.slide_to(i * ROW_STEP, animate)
+            self._fit(row)
+            if row not in skip:
+                row.slide_to(row.depth * INDENT, i * ROW_STEP, animate)
         self.setMinimumHeight(max(0, len(self.rows) * ROW_STEP))
 
     def resizeEvent(self, event):
         for row in self.rows:
-            row.resize(self.width(), ROW_HEIGHT)
+            self._fit(row)
         super().resizeEvent(event)
 
     def add_row(self, row: TaskRow, index: int, animate: bool) -> None:
         self.rows.insert(index, row)
         row.setParent(self)
-        row.resize(self.width(), ROW_HEIGHT)
+        self._fit(row)
         row.show()
-        self.reflow(animate=animate, skip=row if animate else None)
+        self.reflow(animate=animate, skip=(row,) if animate else ())
         if animate:
-            row.fade_in(index * ROW_STEP)
+            row.fade_in(row.depth * INDENT, index * ROW_STEP)
         else:
-            row.move(0, index * ROW_STEP)
+            row.move(row.depth * INDENT, index * ROW_STEP)
 
     def remove_row(self, row: TaskRow) -> None:
         if row in self.rows:
@@ -795,32 +841,61 @@ class ListView(QWidget):
         self.rows = []
         self.setMinimumHeight(0)
 
-    # -- drag reorder ------------------------------------------------------
+    # -- drag reorder / indent ---------------------------------------------
     def begin_drag(self, row: TaskRow) -> None:
-        self._drag_row = row
-        self._drag_from = self.rows.index(row)
-        row.set_lifted(True)
+        i = self.rows.index(row)
+        unit = [row]
+        if row.depth == 0:  # a task carries its subtasks with it
+            while i + len(unit) < len(self.rows) and self.rows[i + len(unit)].depth == 1:
+                unit.append(self.rows[i + len(unit)])
+        self._drag_unit = unit
+        self._drag_from = [(r, r.depth) for r in self.rows]
+        for r in unit:
+            r.stop_sliding()
+            r.set_lifted(True)
 
-    def drag_to(self, row: TaskRow, y: int) -> None:
-        if self._drag_row is not row:
+    def drag_to(self, row: TaskRow, x: int, y: int) -> None:
+        """y picks the slot; dragging right by half an indent nests it under the task above."""
+        unit = self._drag_unit
+        if not unit or unit[0] is not row:
             return
-        limit = max(0, (len(self.rows) - 1) * ROW_STEP)
-        y = max(0, min(limit, y))
-        row.move(0, y)
-        target = max(0, min(len(self.rows) - 1, round(y / ROW_STEP)))
-        current = self.rows.index(row)
-        if target != current:
-            self.rows.pop(current)
-            self.rows.insert(target, row)
-            self.reflow(animate=True, skip=row)
+        rest = [r for r in self.rows if r not in unit]
+        target = max(0, min(len(rest), round(y / ROW_STEP)))
+        # only a lone task can nest (one level deep), and only if something is above it
+        depth = 1 if len(unit) == 1 and x > INDENT // 2 and target > 0 else 0
+        if depth == 0:
+            # a top-level task can't land between a task and its subtasks
+            target = self._nearest_block_edge(rest, target)
+
+        changed = depth != row.depth
+        row.depth = depth
+        order = rest[:target] + unit + rest[target:]
+        changed |= order != self.rows
+        self.rows = order
+
+        y = max(0, min((len(order) - len(unit)) * ROW_STEP, y))
+        for k, r in enumerate(unit):
+            r.move(r.depth * INDENT, y + k * ROW_STEP)
+        if changed:
+            self.reflow(animate=True, skip=unit)
+
+    @staticmethod
+    def _nearest_block_edge(rest: list[TaskRow], target: int) -> int:
+        for dist in range(len(rest) + 1):
+            for i in (target - dist, target + dist):
+                if 0 <= i <= len(rest) and (i == len(rest) or rest[i].depth == 0):
+                    return i
+        return len(rest)
 
     def end_drag(self, row: TaskRow) -> None:
-        if self._drag_row is not row:
+        unit = self._drag_unit
+        if not unit or unit[0] is not row:
             return
-        self._drag_row = None
-        row.set_lifted(False)
-        row.slide_to(self.rows.index(row) * ROW_STEP, animate=True)
-        if self.rows.index(row) != self._drag_from:
+        self._drag_unit = []
+        for r in unit:
+            r.set_lifted(False)
+        self.reflow(animate=True)
+        if [(r, r.depth) for r in self.rows] != self._drag_from:
             self.on_reorder()
 
 
@@ -996,6 +1071,8 @@ class TodoWindow(QWidget):
         self.tasks = load_tasks()
         seed_history(self.tasks)
         self.today = date.today()
+        if self._sync_groups():
+            save_tasks(self.tasks)
         self.daily_mode = bool(self.settings.get("daily_mode", False))
         self.on_top = bool(self.settings.get("on_top", True))
         self.showing_history = False
@@ -1117,7 +1194,8 @@ class TodoWindow(QWidget):
 
         self.input = QLineEdit()
         self.input.setObjectName("input")
-        self.input.setPlaceholderText("Add a task…")
+        self.input.setPlaceholderText("Add a task…   - for a subtask")
+        self.input.setToolTip("Start with - to add it under the last task in the list")
         self.input.returnPressed.connect(self.add_from_input)
         input_lay.addWidget(self.input, 1)
 
@@ -1212,26 +1290,76 @@ class TodoWindow(QWidget):
         d = self.today
         return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
 
-    def _ordered_visible(self) -> list[Task]:
-        """Your manual order for anything outstanding, with today's finished work below."""
-        visible = [t for t in self.tasks if t.visible(self.today)]
-        pending = [t for t in visible if not t.done_today(self.today)]
-        done = [t for t in visible if t.done_today(self.today)]
+    def _subtasks(self) -> dict[str, list[Task]]:
+        kids: dict[str, list[Task]] = {}
+        for t in self.tasks:
+            if t.parent is not None:
+                kids.setdefault(t.parent, []).append(t)
+        return kids
+
+    def _sync_groups(self) -> bool:
+        """A task with subtasks is ticked exactly when all of them are. Returns True if anything changed."""
+        changed = False
+        subtasks = self._subtasks()
+        for parent in self.tasks:
+            kids = subtasks.get(parent.tid)
+            if not kids:
+                continue
+            complete = all(k.checked(self.today) for k in kids)
+            if complete != parent.checked(self.today):
+                self._set_checked(parent, complete)
+                changed = True
+        return changed
+
+    def _set_checked(self, task: Task, on: bool) -> None:
+        if task.checked(self.today) == on:
+            return
+        if on:
+            task.done = self.today
+            append_history(task, self.today)
+        else:
+            remove_history(task, task.done)
+            task.done = None
+
+    def _ordered_visible(self) -> list[tuple[Task, int]]:
+        """Your manual order for anything outstanding, with today's finished work below.
+        Subtasks ride along under their task, and show for as long as it does."""
+        kids = self._subtasks()
+        pending: list[tuple[Task, int]] = []
+        done: list[tuple[Task, int]] = []
+        for t in self.tasks:
+            if t.parent is not None or not t.visible(self.today):
+                continue
+            mine = kids.get(t.tid, [])
+            block = [(t, 0)]
+            block += [(k, 1) for k in mine if not k.checked(self.today)]
+            block += [(k, 1) for k in mine if k.checked(self.today)]
+            (done if t.checked(self.today) else pending).extend(block)
         return pending + done
 
     def rebuild_rows(self, animate: bool) -> None:
         self.list_view.clear()
-        for i, task in enumerate(self._ordered_visible()):
-            row = TaskRow(task, self.today, self.toggle_task, self.delete_task)
+        for i, (task, depth) in enumerate(self._ordered_visible()):
+            row = TaskRow(task, self.today, self.toggle_task, self.delete_task, depth)
             self.list_view.add_row(row, i, animate=False)
         self.list_view.reflow(animate=False)
         self.empty_label.setVisible(not self.list_view.rows)
+        self.refresh_rows(animate=False)
         self.refresh_counts(animate=animate)
 
+    def refresh_rows(self, animate: bool) -> None:
+        kids = self._subtasks()
+        for row in self.list_view.rows:
+            mine = kids.get(row.task.tid) if row.depth == 0 else None
+            row.progress = (sum(k.checked(self.today) for k in mine), len(mine)) if mine else None
+            row.refresh_state(animate)
+
     def refresh_counts(self, animate: bool = True) -> None:
-        visible = [t for t in self.tasks if t.visible(self.today)]
+        # a task with subtasks is just their sum, so count the subtasks instead of it
+        kids = self._subtasks()
+        visible = [t for t, _ in self._ordered_visible() if t.tid not in kids]
         total = len(visible)
-        done = sum(1 for t in visible if t.done_today(self.today))
+        done = sum(1 for t in visible if t.checked(self.today))
         overdue = sum(1 for t in visible if t.overdue_days(self.today))
         if total == 0:
             self.count_label.setText("nothing on today")
@@ -1245,23 +1373,51 @@ class TodoWindow(QWidget):
         self.progress.set_value(done / total if total else 0.0, animate=animate)
 
     def commit_order(self) -> None:
-        """Write the on-screen row order back into tasks.txt line order."""
+        """Write the on-screen order and indentation back into tasks.txt."""
+        head = None
+        for row in self.list_view.rows:
+            if row.depth == 0 or head is None:
+                row.depth = 0
+                row.task.parent = None
+                head = row.task
+            else:
+                row.task.parent = head.tid
         new_order = iter([row.task for row in self.list_view.rows])
         visible = {id(row.task) for row in self.list_view.rows}
         self.tasks = [next(new_order) if id(t) in visible else t for t in self.tasks]
+        self._sync_groups()
         save_tasks(self.tasks)
+        self.refresh_rows(animate=True)
+        self.refresh_counts()
 
     # -- actions -----------------------------------------------------------
     def add_from_input(self) -> None:
         title = clean(self.input.text())
+        as_subtask = title.startswith("-")
+        if as_subtask:
+            title = clean(title[1:])
         if not title:
             return
+
+        # new tasks land at the end of the last outstanding task's block, above anything
+        # already ticked; "-" makes it a subtask of that task
+        index, head, pending = 0, None, False
+        for i, r in enumerate(self.list_view.rows):
+            if r.depth == 0:
+                pending = not r.task.checked(self.today)
+                if pending:
+                    head = r.task
+            if pending:
+                index = i + 1
+        parent = head if as_subtask else None
+
         task = Task(
             kind="daily" if self.daily_mode else "once",
             tid=uuid.uuid4().hex[:8],
             created=self.today,
             done=None,
             title=title,
+            parent=parent.tid if parent else None,
         )
         self.tasks.append(task)
         save_tasks(self.tasks)
@@ -1269,33 +1425,40 @@ class TodoWindow(QWidget):
         if self.showing_history:
             self.toggle_history()
 
-        # new tasks land at the end of the pending block, above anything already ticked
-        index = sum(1 for r in self.list_view.rows if not r.task.done_today(self.today))
-        row = TaskRow(task, self.today, self.toggle_task, self.delete_task)
+        row = TaskRow(task, self.today, self.toggle_task, self.delete_task, 1 if parent else 0)
         self.list_view.add_row(row, index, animate=True)
         self.empty_label.hide()
+        self.refresh_rows(animate=True)
         self.refresh_counts()
 
     def toggle_task(self, row: TaskRow) -> None:
         task = row.task
-        if task.done_today(self.today):
-            task.done = None
-            remove_history(task, self.today)
-        else:
-            task.done = self.today
-            append_history(task, self.today)
+        kids = self._subtasks().get(task.tid) if row.depth == 0 else None
+        want = not task.checked(self.today)
+        for t in kids or [task]:  # ticking a task with subtasks ticks (or clears) all of them
+            self._set_checked(t, want)
+        self._sync_groups()
         save_tasks(self.tasks)
-        row.refresh_state(animate=True)
+        self.refresh_rows(animate=True)
         self.refresh_counts()
 
     def delete_task(self, row: TaskRow) -> None:
-        if row.task in self.tasks:
-            self.tasks.remove(row.task)
-            save_tasks(self.tasks)
+        task = row.task
+        if task in self.tasks:
+            self.tasks.remove(task)
+        for t in self.tasks:  # its subtasks stay, moved out to top level
+            if t.parent == task.tid:
+                t.parent = None
+        self._sync_groups()
+        save_tasks(self.tasks)
 
         def finish():
+            for r in self.list_view.rows:
+                if r.task.parent is None:
+                    r.depth = 0
             self.list_view.remove_row(row)
             self.empty_label.setVisible(not self.list_view.rows)
+            self.refresh_rows(animate=True)
             self.refresh_counts()
 
         row.fade_out(finish)
@@ -1397,6 +1560,8 @@ class TodoWindow(QWidget):
     def check_day_change(self) -> None:
         if date.today() != self.today:
             self.today = date.today()
+            if self._sync_groups():
+                save_tasks(self.tasks)
             self.date_label.setText(self._date_text())
             self.rebuild_rows(animate=False)
             if self.showing_history:
